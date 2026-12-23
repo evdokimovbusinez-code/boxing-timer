@@ -6,38 +6,36 @@
 class StompProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    const D = globalThis.BoxDetect;
     this.win = Math.max(1, Math.round(sampleRate * 0.0107 / 128)); // окно ≈ 10,7 мс
-    this.det = new D.OnsetDetector({ floor0: 0.01, dt: 10.7, refractory: 110 });
-    this.n = 0; this.peak = 0;
-    this.capture = null;     // после атаки ловим максимум ~30 мс
+    this.hits = new globalThis.BoxDetect.HitTracker();
+    this.n = 0; this.peak = 0; this.low = 0; this.all = 0;
+    this.alive = 0;
     this.meter = false; this.meterN = 0; this.meterMax = 0;
     this.port.onmessage = (e) => { if ('meter' in e.data) this.meter = !!e.data.meter; };
   }
+  // Вход 0 — низ (до 400 Гц), вход 1 — весь звук: по их энергии видно, глухой удар или звонкий.
   process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
+    const ch = inputs[0] && inputs[0][0], full = inputs[1] && inputs[1][0];
     if (!ch) return true;
-    let p = this.peak;
-    for (let i = 0; i < ch.length; i++) { const a = ch[i] < 0 ? -ch[i] : ch[i]; if (a > p) p = a; }
-    this.peak = p;
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i], a = v < 0 ? -v : v;
+      if (a > this.peak) this.peak = a;
+      this.low += v * v;
+      if (full) this.all += full[i] * full[i];
+    }
     if (++this.n < this.win) return true;
     const t = currentTime * 1000, v = this.peak;
-    this.n = 0; this.peak = 0;
-
-    const hit = this.det.push(v, t, 0); // порог ×3 от фона; настоящий порог применяет главный поток
-    if (this.capture) {
-      if (v > this.capture.max) this.capture.max = v;
-      if (t - this.capture.t >= 30) {
-        this.port.postMessage({ type: 'hit', peak: this.capture.max, floor: this.det.floor });
-        this.capture = null;
-      }
-    } else if (hit) {
-      this.capture = { t: t, max: v };
-    }
+    const hit = this.hits.push(v, full ? { low: this.low, all: this.all } : null, t);
+    const ev = this.hits.ev;
+    if (ev && !ev.told && t - ev.t0 >= 20) { ev.told = true; this.port.postMessage({ type: 'onset' }); } // пора снять спектр удара
+    if (t - this.alive > 4000) { this.alive = t; this.port.postMessage({ type: 'alive' }); } // «слышу» — иначе главный поток перезапустит микрофон
+    this.n = 0; this.peak = 0; this.low = 0; this.all = 0;
+    // ago — сколько мс назад был пик: у аудиопотока свои часы, главный поток вычтет это из своих.
+    if (hit) this.port.postMessage({ type: 'hit', peak: hit.peak, floor: hit.floor, lowHigh: hit.lowHigh, ago: t - hit.at });
     if (this.meter) {
       if (v > this.meterMax) this.meterMax = v;
       if (++this.meterN >= 5) {
-        this.port.postMessage({ type: 'level', level: this.meterMax, floor: this.det.floor });
+        this.port.postMessage({ type: 'level', level: this.meterMax, floor: this.hits.det.floor });
         this.meterN = 0; this.meterMax = 0;
       }
     }

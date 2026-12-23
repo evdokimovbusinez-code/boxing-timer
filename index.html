@@ -59,6 +59,7 @@
   <div id="idleControls" class="idle-controls">
     <p class="hint status" id="idleStatus"><i id="idleDot" class="dot"></i><span id="idleHint"></span></p>
     <p class="hint small" id="idleSub"></p>
+    <button id="btnDeaf" class="chip chip-warn" type="button" hidden><svg><use href="#i-foot"/></svg><span data-i18n="st.deaf">Топот не слышит — включить</span></button>
   </div>
 
   <div id="pauseControls" class="pause-controls">
@@ -195,7 +196,7 @@
                 <button data-v="single" type="button" data-i18n="sp.single">Один</button>
                 <button data-v="double" type="button" data-i18n="sp.double">Двойной</button>
               </div></div>
-            <label class="row stomp-only"><span><span data-i18n="during">Пауза топотом во время тренировки</span><em id="stompDuringHint"></em></span>
+            <label class="row stomp-only"><span><span data-i18n="during">Пауза топотом в тренировке</span><em id="stompDuringHint"></em></span>
               <select class="pick" id="stompDuring">
                 <option value="none" data-i18n="du.none">Нет</option>
                 <option value="rest" data-i18n="du.rest">В отдыхе</option>

@@ -42,59 +42,102 @@
     return hit;
   };
 
-  /** Двойной удар — ровно два удара и тишина.
-   *  Второй должен прийти через [min, max] мс после первого; перед первым — тишина quietBefore,
-   *  после второго — тишина quietAfter. Так ритм (бочка в музыке, шаги, чужой таймер) не считается топотом.
-   *  push(t) → 'first' | 'second' (ждём тишину, потом confirm) | 'ignored' | 'cancel'. */
-  function DoubleTap(min, max, quietBefore, quietAfter) {
-    this.min = min || 90; this.max = max || 900;
-    this.quietBefore = quietBefore == null ? 500 : quietBefore;
-    this.quietAfter = quietAfter == null ? 450 : quietAfter;
+  /** Сборщик ударов: окно ≈ 10,7 мс → событие «был удар» с настоящим пиком.
+   *  Топот — не один щелчок: пятка, потом стопа, иногда шорох перед ними. Поэтому после начала удара ждём, пока
+   *  уровень растёт (до 150 мс), и отдаём один удар с моментом пика, а не слабое начало.
+   *  push(low, raw, t): low — пик окна после фильтра 400 Гц; raw — { low, all } энергии окна или null. */
+  function HitTracker(o) {
+    o = o || {};
+    this.det = new OnsetDetector({ floor0: o.floor0 || 0.005, dt: o.dt || 10.7, refractory: 110, minFloor: o.minFloor });
+    this.hold = o.hold || 55; this.grow = o.grow || 30; this.maxLen = o.maxLen || 150;
+    this.ev = null; this.lastPeak = 0; this.lastAt = -1e9;
+  }
+  HitTracker.prototype.push = function (v, raw, t) {
+    var d = this.det, e = this.ev, slow = d.slow, out = null;
+    var hit = d.push(v, t, 0);
+    // Слабый шорох прямо перед топом не должен заслонить сам топ на время «отскока».
+    if (!hit && !e && t - this.lastAt < 110 && v > this.lastPeak * 2.5 && v > slow * d.rise && v > d.floor * d.floorMult) hit = true;
+    if (e) {
+      if (v > e.peak) { e.peak = v; e.at = t; }
+      if (raw) { e.low += raw.low; e.all += raw.all; }
+      if ((t - e.t0 >= this.hold && t - e.at >= this.grow) || t - e.t0 >= this.maxLen) {
+        out = { at: e.at, peak: e.peak, floor: e.floor, lowHigh: e.all > 0 ? e.low / (Math.max(0, e.all - e.low) + 1e-20) : null };
+        this.lastPeak = e.peak; this.lastAt = e.at; this.ev = null;
+      }
+    } else if (hit) this.ev = { t0: t, at: t, peak: v, floor: d.floor, low: raw ? raw.low : 0, all: raw ? raw.all : 0 };
+    return out;
+  };
+
+  /** Судья: два похожих удара и тишина вокруг = двойной топ. «Тишина» — относительно силы самой пары: разговор,
+   *  отскок и далёкая груша тише топота у телефона и паре не мешают, а равные удары рядом (музыка, шаги) — отменяют.
+   *  hit({ t, peak, floor, lowHigh, score, felt }) → почему удар принят или нет:
+   *  'quiet' тихо · 'thin' нет низа · 'other' модель: не топот · 'unfelt' корпус не дрогнул · 'bounce' отскок
+   *  'first' · 'second' (ждём тишину confirmDelay(), потом confirm) · 'rhythm' третий равный — это ритм. */
+  function StompJudge(o) {
+    this.sens = 0.55; this.cal = null; this.strict = false; this.single = false; this.needFelt = false;
+    this.min = 160; this.max = 850; this.before = 700; this.after = 380; this.like = 0.35;
+    this.known = 0; this.since = 0; // сила последнего сработавшего топа; с какого момента слушаем раунд
+    this.absHi = 0.05; this.absLo = 0.003; this.low = LOW_MIN;
+    for (var k in o || {}) this[k] = o[k];
     this.clear();
   }
-  DoubleTap.prototype.clear = function () { this.first = 0; this.second = 0; this.gap = 0; this.last = -1e9; this.beforeFirst = -1e9; };
-  // Тишина вокруг пары должна быть заметно длиннее промежутка внутри неё — иначе это ритм.
-  DoubleTap.prototype.quiet = function (gap, base) { return Math.max(base, gap * 1.35); };
-  DoubleTap.prototype.push = function (t) {
-    if (this.second) {
-      if (t - this.second < this.min) return 'ignored';       // отскок второго удара
-      if (t - this.second <= this.quiet(this.gap, this.quietAfter)) { this.second = 0; this.first = 0; this.last = t; return 'cancel'; } // третий — это ритм
-      this.second = 0;
+  StompJudge.prototype.clear = function () { this.log = []; this.first = null; this.second = null; };
+  // В раунде рядом бьют по груше и лапам: «двойка» — те же два удара и тишина. Отличие одно — топают у самого телефона.
+  // Поэтому в раунде оба топа должны быть в 1,5 раза громче обычного удара вокруг (80-й процентиль за 2,5 минуты;
+  // не максимум — иначе свой же неудачный топ заглушил бы следующий) и не вдвое тише топа, который уже срабатывал.
+  StompJudge.prototype.loudEnough = function (lo, t, felt) {
+    if (!this.strict || felt) return true; // корпус дрогнул на обоих — точно топ рядом, а не груша
+    if (lo < (this.cal || this.known) * 0.5) return false;
+    var a = this.log.filter(function (h) { return t - h.t < 150000; }).map(function (h) { return h.peak; }).sort(function (x, y) { return x - y; });
+    // Сравнивать не с чем: сила топа знакома, прошло 20 с и вокруг тихо (не груша) или топ просто громкий.
+    if (a.length < 8) return !!(this.cal || this.known) || t - this.since > 20000 || lo >= this.absHi * 1.6;
+    return lo >= a[Math.floor(a.length * 0.8)] * 1.5;
+  };
+  StompJudge.prototype.thr = function (t, floor) {
+    var wait = !!this.first && !this.second && t - this.first.t <= this.max;
+    return threshold({ sens: this.sens, cal: this.cal, floor: floor, second: wait, absHi: this.absHi, absLo: this.absLo }) * (this.strict ? 1.4 : 1);
+  };
+  /** Был ли в (from, to) удар, сравнимый по силе с level. */
+  StompJudge.prototype.busy = function (from, to, level) {
+    var like = this.strict ? 0.65 : this.like;
+    return this.log.some(function (h) { return h.t >= from && h.t < to && h.peak >= level * like; });
+  };
+  StompJudge.prototype.quietFor = function (base) { return Math.max(base, (this.gap || 0) * 1.35) * (this.strict ? 1.5 : 1); };
+  StompJudge.prototype.hit = function (h) {
+    var f = this.first, s = this.second, wait = !!f && !s && h.t - f.t <= this.max;
+    if (h.peak < this.thr(h.t, h.floor)) return 'quiet';
+    if (h.lowHigh != null && h.lowHigh < this.low * (wait ? 0.6 : 1)) return 'thin';
+    // Модель учится на пяти топах — громкому удару с сильным низом верим и при слабой её уверенности.
+    if (h.score != null && h.score < (wait || (this.cal && h.peak >= this.cal * 0.6) ? 0.25 : 0.5)) return 'other';
+    if (this.needFelt && !h.felt) return 'unfelt';
+    var prev = s || f;
+    // Отскок и перекат стопы — часть того же топа; если он сильнее — это и был топ.
+    if (prev && h.t - prev.t < this.min) { prev.peak = Math.max(prev.peak, h.peak); return 'bounce'; }
+    this.log.push(h); if (this.log.length > 200) this.log.shift();
+    if (s) {
+      if (h.t - s.t > this.quietFor(this.after)) this.second = null;
+      else if (h.peak < Math.min(f.peak, s.peak) * (this.strict ? 0.65 : this.like)) return 'bounce';
+      else { this.first = this.second = null; return 'rhythm'; }
+    } else if (wait && !this.single) {
+      var lo = Math.min(f.peak, h.peak), hi = Math.max(f.peak, h.peak);
+      this.gap = h.t - f.t;
+      if (lo >= hi * 0.25 && this.loudEnough(lo, h.t, f.felt && h.felt) && !this.busy(f.t - this.quietFor(this.before), f.t, lo)) { this.second = h; return 'second'; }
     }
-    if (this.first) {
-      var d = t - this.first;
-      if (d < this.min) return 'ignored';                      // отскок того же удара
-      if (d <= this.max && this.first - this.beforeFirst >= this.quiet(d, this.quietBefore)) {
-        this.second = t; this.gap = d; this.first = 0; this.last = t;
-        return 'second';
-      }
+    this.gap = 0;
+    this.first = h; this.second = null;
+    if (this.single) {
+      if (this.busy(h.t - 900, h.t, h.peak) || !this.loudEnough(h.peak, h.t, h.felt)) { this.first = null; return 'rhythm'; }
+      this.second = h; return 'second';
     }
-    this.beforeFirst = this.last;
-    this.first = t; this.last = t;
     return 'first';
   };
-  /** Сколько ждать тишины после второго удара, прежде чем подтвердить. */
-  DoubleTap.prototype.confirmDelay = function () { return this.quiet(this.gap, this.quietAfter); };
-  /** true — двойной топ подтверждён (после второго удара была тишина). */
-  DoubleTap.prototype.confirm = function (t) {
-    if (this.second && t - this.second >= this.confirmDelay() - 1) { this.second = 0; return true; }
-    return false;
+  /** Сколько ждать тишины после последнего удара, прежде чем подтвердить. */
+  StompJudge.prototype.confirmDelay = function () { return this.quietFor(this.single ? 700 : this.after); };
+  StompJudge.prototype.confirm = function (t) {
+    if (!this.second || t - this.second.t < this.confirmDelay() - 1) return false;
+    this.known = this.second.peak;
+    this.first = this.second = null; return true;
   };
-  DoubleTap.prototype.waiting = function (t) { return !!this.first && t - this.first <= this.max; };
-
-  /** Одиночный удар тоже должен быть отдельным, а не частью ритма. */
-  function SingleTap(quietBefore, quietAfter) { this.qb = quietBefore || 900; this.qa = quietAfter || 700; this.last = -1e9; this.cand = 0; }
-  SingleTap.prototype.push = function (t) {
-    var isolated = t - this.last >= this.qb;
-    if (this.cand && t - this.cand <= this.qa) this.cand = 0;  // второй рядом — отменяем
-    else if (isolated) this.cand = t;
-    this.last = t;
-  };
-  SingleTap.prototype.confirm = function (t) {
-    if (this.cand && t - this.cand >= this.qa) { this.cand = 0; return true; }
-    return false;
-  };
-  SingleTap.prototype.clear = function () { this.cand = 0; this.last = -1e9; };
 
   /** Касание экрана и вибрация самого телефона (хаптика) дают «тук» в корпусе — для микрофона и датчика
    *  он неотличим от топота. touch(t) — палец коснулся/отпустил или телефон завибрировал;
@@ -123,11 +166,12 @@
 
   function lerp(a, b, t) { return a + (b - a) * t; }
 
-  /** Порог: по калибровке, если она есть, иначе — по чувствительности. second — для второго топа (тише). */
+  /** Порог: по калибровке, если она есть, иначе — по чувствительности. second — для второго топа (тише).
+   *  Чувствительность — по логарифму: громкость так и слышится, а линейно середина шкалы была глухой. */
   function threshold(opts) {
-    var sens = opts.sens, base;
-    if (opts.cal) base = opts.cal * lerp(0.9, 0.3, sens);
-    else base = Math.max(lerp(opts.absHi, opts.absLo, sens), opts.floor * lerp(14, 3.2, sens));
+    var sens = opts.sens, base, log = function (hi, lo) { return hi * Math.pow(lo / hi, sens); };
+    if (opts.cal) base = opts.cal * lerp(0.7, 0.2, sens);
+    else base = Math.max(log(opts.absHi, opts.absLo), opts.floor * log(14, 3.2));
     return opts.second ? base * 0.65 : base;
   }
 
@@ -161,18 +205,7 @@
     return 10 * Math.log(t + 1e-20) / Math.LN10;
   }
 
-  /** Доля низа: энергия 20–400 Гц к энергии 400–8000 Гц. У топота низ сильный, у писка, хлопка, щелчка — нет. */
-  function lowHigh(db, sampleRate, fftSize) {
-    var binHz = sampleRate / fftSize, lo = 0, hi = 0;
-    for (var i = 1; i < db.length; i++) {
-      var f = i * binHz, v = db[i];
-      if (!(v > -200)) continue;
-      var p = Math.pow(10, v / 10);
-      if (f >= 20 && f < 400) lo += p; else if (f >= 400 && f < 8000) hi += p;
-    }
-    return lo / (hi + 1e-20);
-  }
-  var LOW_MIN = 0.25; // ниже — точно не топот
+  var LOW_MIN = 0.2; // энергия низа к остальному: ниже — точно не топот
 
   function sigmoid(z) { return 1 / (1 + Math.exp(-z)); }
 
@@ -215,8 +248,8 @@
     return sigmoid(z);
   }
 
-  var api = { OnsetDetector: OnsetDetector, DoubleTap: DoubleTap, SingleTap: SingleTap, TouchGuard: TouchGuard, PeakCollector: PeakCollector, threshold: threshold, lerp: lerp,
-    features: features, levelDb: levelDb, lowHigh: lowHigh, LOW_MIN: LOW_MIN, trainModel: trainModel, predict: predict, BANDS: BANDS };
+  var api = { OnsetDetector: OnsetDetector, HitTracker: HitTracker, StompJudge: StompJudge, TouchGuard: TouchGuard, PeakCollector: PeakCollector, threshold: threshold, lerp: lerp,
+    features: features, levelDb: levelDb, LOW_MIN: LOW_MIN, trainModel: trainModel, predict: predict, BANDS: BANDS };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.BoxDetect = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

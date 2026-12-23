@@ -221,6 +221,9 @@ body[data-paused="1"] .phase-label { color: var(--warn); }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; opacity: .35; flex: none; }
 .dot.on { background: #34c759; opacity: 1; box-shadow: 0 0 0 3px rgba(52, 199, 89, .25); }
 .dot[hidden] { display: none; }
+/* Топот должен работать, но не слышит — это видно сразу, а не мелкой строкой */
+.chip-warn { margin-top: 6px; background: var(--warn); color: #120f00; }
+.chip-warn[hidden] { display: none; }
 
 /* ---------- Кнопки ---------- */
 .btn {
@@ -316,8 +319,9 @@ button:active { transform: scale(.96); }
 .tab.on { background: var(--panel-2); color: var(--fg); }
 .tab.on svg { color: var(--accent); }
 .sheet-nav .btn-done { margin-left: auto; }
-/* узкий экран (телефон): у неактивных вкладок — только значок, подпись — у текущей, как в панели вкладок iOS */
-@container (max-width: 960px) { .tab:not(.on) span { display: none; } .tab { padding: 0 12px; } }
+/* телефон: подписи у всех вкладок, пока помещаются; на узком (iPhone SE) — подпись только у текущей */
+@container (max-width: 960px) { .tab { padding: 0 10px; gap: 6px; font-size: 14px; } .tab svg { font-size: 18px; } .sheet-nav { gap: 2px; } }
+@container (max-width: 720px) { .tab:not(.on) span { display: none; } .tab { padding: 0 12px; font-size: 16px; } }
 
 .sheet-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .sheet-body {
@@ -331,7 +335,7 @@ button:active { transform: scale(.96); }
 
 /* Готовые тренировки — одной строкой над колёсами: формула крупно, название под ней */
 .opts.presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0 0 10px; }
-.preset { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-height: 54px; padding: 4px 8px; border-radius: 14px; }
+.opt.preset { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-height: 54px; padding: 4px 8px; border-radius: 14px; }
 .preset b { font-size: 18px; color: var(--fg); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .preset span { font-size: 13px; }
 
@@ -435,11 +439,14 @@ body[data-phase="idle"] .phase-label, body[data-phase="done"] .phase-label { dis
 .meter i { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #4cd964; }
 .meter b { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--warn); left: 50%; }
 .meter.hit i { background: var(--warn); }
-.meter-count { flex: none; font-size: 14px; color: var(--muted); text-align: right; }
+.meter-count { flex: none; width: 52%; font-size: 15px; font-weight: 600; color: var(--muted); text-align: right; }
+.meter-count.good { color: var(--fg); }
+.meter-count.bad { color: var(--warn); }
+.meter-count.win { color: #4cd964; }
 
 .toast {
-  position: absolute; left: 50%; top: calc(14px + var(--st)); z-index: 50;
-  transform: translate(-50%, -150%);
+  position: absolute; left: 50%; bottom: calc(14px + var(--sb)); z-index: 50; /* снизу: сверху вкладки, план и надписи */
+  transform: translate(-50%, calc(100% + 40px));
   background: rgba(20, 20, 24, .96); color: var(--fg);
   padding: 10px 16px; border-radius: 12px; font-size: 15px; font-weight: 600;
   max-width: calc(100% - 32px); text-align: center;

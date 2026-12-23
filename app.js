@@ -11,11 +11,11 @@
   /* ================= Настройки ================= */
   var DEFAULTS = {
     rounds: 10, roundSec: 120, restSec: 60, prepSec: 10, warnSec: 10,
-    lang: 'ru', voice: true, volume: 1.4, loudRounds: true,
-    countVoice: true, halfVoice: false, sndStart: 'r_start', sndEnd: 'r_end', sndWarn: 'clapper', tickSec: 5, font: 'rounded', rev: 5,
+    lang: 'ru', voice: true, volume: 1.4, loudRounds: false,
+    countVoice: true, halfVoice: false, sndStart: 'r_start', sndEnd: 'r_end', sndWarn: 'clapper', tickSec: 5, font: 'rounded', rev: 6,
     mode: 'spar', bagGoal: 'burst', bagLevel: 'amateur',
-    stompMode: 'mic', stompPattern: 'double', stompInRound: false, sens: 0.55,
-    calMic: null, calMotion: null, stompModel: null,
+    stompMode: 'mic', stompPattern: 'double', stompInRound: true, sens: 0.55,
+    calMic: null, calLow: null, calMotion: null, stompModel: null,
     commands: false, flip: false, eco: false, dimIdle: true,
     weekGoal: 3, remind: false, remindDays: [2, 4, 6], remindTime: '19:00' // дни — как в iOS: 1 = воскресенье
   };
@@ -46,6 +46,9 @@
     if (S.sndEnd === 'r_gong') S.sndEnd = 'r_end';
     S.rev = 5;
   }
+  // Владелец: «топнуть дважды — пауза — совсем не работает». Раньше микрофон на тренировке был выключен; теперь топот
+  // слушается всегда. Модель обучена на старых признаках — сбрасываем, порог громкости остаётся.
+  if (saved && !(saved.rev >= 6)) { S.loudRounds = false; S.stompInRound = true; S.stompModel = null; S.rev = 6; }
   // Язык: у тех, кто уже пользовался, — русский как был; новому — по языку телефона.
   if (!saved || !saved.lang) S.lang = saved ? 'ru' : (/^ru|^uk|^be|^kk/i.test(navigator.language || 'ru') ? 'ru' : 'en');
   /** Текст интерфейса на текущем языке. */
@@ -245,7 +248,8 @@
           if (!this.sample('tick', t, Voice.isSpeaking() ? 0.35 : 0.9)) this.knock(t);
           len = 0.1; break;
       }
-      this.mark(len + 0.6); // пока звучит свой сигнал, топот не слушаем
+      // Пока звучит свой сигнал, топот не слушаем. Короткий писк хвоста не даёт — иначе после паузы таймер глух лишнюю секунду.
+      this.mark(len + (len > 0.35 ? 0.6 : 0.1));
       return Math.round(len * 1000);
     },
     // Свисток рефери: высокий тон с быстрой трелью и немного «дыхания».
@@ -523,33 +527,34 @@
     }
   };
   // iOS иногда отпускает блокировку сам — раз в 20 секунд проверяем и берём снова.
-  setInterval(function () { if (App.unlocked) Wake.request(); }, 20000);
+  setInterval(function () { if (App.unlocked) Wake.request(); Stomp.check(); }, 20000);
 
   /* ================= Детектор топота ================= */
   var Stomp = {
     stream: null, src: null, lp: null, feat: null, featBuf: null, node: null, sink: null,
-    analyser: null, buf: null, timer: null, starting: null, cap: null, workletReady: null, workletCtx: null,
+    analyser: null, buf: null, timer: null, starting: null, workletReady: null, workletCtx: null,
     motionOn: false, mPrev: null,
-    micDet: new D.OnsetDetector({ floor0: 0.01, dt: 12, refractory: 120 }),
-    motDet: new D.OnsetDetector({ floor0: 0.05, dt: 16, refractory: 140, minFloor: 0.005 }),
-    dbl: new D.DoubleTap(90, 900, 500, 450),
-    sgl: new D.SingleTap(900, 700),
+    hits: new D.HitTracker({ dt: 12 }),                                   // запасной путь без AudioWorklet
+    motHits: new D.HitTracker({ dt: 16, floor0: 0.05, minFloor: 0.005 }), // датчик движения
+    judge: new D.StompJudge(),
     guard: new D.TouchGuard(450), // касание экрана и хаптика — «тук» в корпусе, не топот
-    muteUntil: 0, level: 0, floor: 0.01, thr: 1, mLevel: 0, mThr: 1, lastP: null,
-    lastMic: -1e9, lastMotion: -1e9,
+    muteUntil: 0, level: 0, floor: 0.01, mLevel: 0, shakes: [], snap: null, aliveAt: 0,
     paused: false, suspended: false, cal: null,
 
     muteFor: function (ms) { this.muteUntil = Math.max(this.muteUntil, now() + ms); },
     // Палец на экране или телефон сам вибрирует: удары рядом не считаем, начатый двойной топ сбрасываем.
-    touched: function () { this.guard.touch(now()); this.dbl.clear(); this.sgl.clear(); },
+    touched: function () { this.guard.touch(now()); this.judge.first = this.judge.second = null; },
     needsMic: function () { return S.stompMode === 'mic' || S.stompMode === 'both'; },
     needsMotion: function () { return S.stompMode === 'motion' || S.stompMode === 'both'; },
+    // В приложении датчик помогает микрофону и в режиме «Микрофон»: дрогнул корпус — топали рядом. На сайте iPhone
+    // спросил бы ещё одно разрешение при каждом запуске — там обходимся без него.
+    wantsFelt: function () { return S.stompMode === 'mic' && NATIVE; },
     micLive: function () { return !!(this.stream && this.stream.getAudioTracks().some(function (t) { return t.readyState === 'live'; })); },
 
     // Вызывать в обработчике касания (iOS просит жест для разрешений).
     apply: function () {
       var jobs = [];
-      if (this.needsMotion()) jobs.push(this.startMotion()); else this.stopMotion();
+      if (this.needsMotion()) jobs.push(this.startMotion()); else if (this.wantsFelt()) this.startMotion(true); else this.stopMotion();
       if (this.needsMic() && !this.paused && !this.suspended) jobs.push(this.startMic()); else this.stopMic();
       var self = this;
       return Promise.all(jobs).then(function () { UI.renderStatus(); return self; });
@@ -579,14 +584,18 @@
       if (!c.audioWorklet) return Promise.resolve(false);
       if (this.workletCtx === c && this.workletReady) return this.workletReady;
       this.workletCtx = c;
-      this.workletReady = c.audioWorklet.addModule('detect.js')
-        .then(function () { return c.audioWorklet.addModule('stomp-worklet.js'); })
-        .then(function () { return true; })
-        .catch(function () { return false; });
+      // Одним файлом из памяти: внутри приложения (capacitor://) и офлайн ворклет по адресу грузится не всегда.
+      // Не успел за 4 с — не ждём молча, а слушаем запасным путём (опрос анализатора).
+      var text = function (u) { return fetch(u).then(function (r) { return r.text(); }); };
+      var load = Promise.all([text('detect.js'), text('stomp-worklet.js')]).then(function (t) {
+        var url = URL.createObjectURL(new Blob([t.join('\n')], { type: 'text/javascript' }));
+        return c.audioWorklet.addModule(url).then(function () { URL.revokeObjectURL(url); return true; });
+      }).catch(function () { return false; });
+      this.workletReady = Promise.race([load, new Promise(function (ok) { setTimeout(function () { ok(false); }, 4000); })]);
       return this.workletReady;
     },
 
-    startMic: function () {
+    startMic: function (quiet) {
       var self = this;
       if (this.micLive() && (this.node || this.analyser)) return Promise.resolve();
       if (this.starting) return this.starting;
@@ -613,28 +622,30 @@
         self.lp = c.createBiquadFilter(); self.lp.type = 'lowpass'; self.lp.frequency.value = 400; self.lp.Q.value = 0.7;
         self.src.connect(self.lp);
         if (hasWorklet) {
-          self.node = new AudioWorkletNode(c, 'stomp', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+          self.node = new AudioWorkletNode(c, 'stomp', { numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [1] });
           self.sink = c.createGain(); self.sink.gain.value = 0;
-          self.lp.connect(self.node); self.node.connect(self.sink); self.sink.connect(c.destination);
+          self.lp.connect(self.node, 0, 0); self.src.connect(self.node, 0, 1); self.node.connect(self.sink); self.sink.connect(c.destination);
           self.node.port.onmessage = function (e) {
             var m = e.data;
-            if (m.type === 'hit') self.onMicHit(m.peak, m.floor, now() - 30);
+            self.aliveAt = now();
+            if (m.type === 'hit') self.onMicHit(m, now() - m.ago);
+            else if (m.type === 'onset') self.snapshot();
             else if (m.type === 'level') { self.level = m.level; self.floor = m.floor; }
           };
+          self.aliveAt = now();
           self.setMeter(!$('settings').hidden);
         } else {
           // Запасной путь без AudioWorklet: опрос анализатора.
           self.analyser = c.createAnalyser(); self.analyser.fftSize = 512;
           self.buf = new Float32Array(self.analyser.fftSize);
           self.lp.connect(self.analyser);
-          self.micDet.reset(0.01);
           clearInterval(self.timer);
           self.timer = setInterval(function () { self.pollMic(); }, 12);
         }
         stream.getAudioTracks()[0].addEventListener('ended', function () { self.stopMic(); UI.renderStatus(); });
       }).catch(function () {
-        UI.toast(L('t.noMic'));
-      }).then(function () { self.starting = null; });
+        if (!quiet) UI.toast(L('t.noMic'));
+      }).then(function () { self.starting = null; UI.renderStatus(); });
       return this.starting;
     },
     stopMic: function () {
@@ -643,80 +654,80 @@
       [this.src, this.lp, this.feat, this.sink, this.analyser].forEach(function (n) { if (n) try { n.disconnect(); } catch (e) {} });
       if (this.stream) this.stream.getTracks().forEach(function (t) { t.stop(); });
       this.stream = this.src = this.lp = this.feat = this.node = this.sink = this.analyser = null;
-      this.cap = null;
       try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
     },
     setMeter: function (on) { if (this.node) this.node.port.postMessage({ meter: !!on }); },
     pollMic: function () {
       if (!this.analyser) return;
       this.analyser.getFloatTimeDomainData(this.buf);
-      var peak = 0;
-      for (var i = 0; i < this.buf.length; i++) { var a = Math.abs(this.buf[i]); if (a > peak) peak = a; }
-      var t = now();
-      this.level = peak; this.floor = this.micDet.floor;
-      var hit = this.micDet.push(peak, t, 0);
-      if (this.cap) {
-        if (peak > this.cap.max) this.cap.max = peak;
-        if (t - this.cap.t >= 30) { var c = this.cap; this.cap = null; this.onMicHit(c.max, this.micDet.floor, c.t); }
-      } else if (hit) this.cap = { t: t, max: peak };
+      if (!this.full) this.full = new Float32Array(this.feat.fftSize);
+      this.feat.getFloatTimeDomainData(this.full);
+      var peak = 0, low = 0, all = 0, n = this.buf.length, off = this.full.length - n;
+      for (var i = 0; i < n; i++) { var a = Math.abs(this.buf[i]); if (a > peak) peak = a; low += a * a; all += this.full[off + i] * this.full[off + i]; }
+      var t = now(), had = this.hits.ev, h = this.hits.push(peak, { low: low, all: all }, t);
+      this.level = peak; this.floor = this.hits.det.floor; this.aliveAt = t;
+      if (!had && this.hits.ev) this.snapshot();
+      if (h) this.onMicHit(h, h.at);
     },
-    micThr: function (t, floor) {
-      return D.threshold({ sens: S.sens, cal: S.calMic, floor: floor, second: this.dbl.waiting(t), absHi: 0.12, absLo: 0.012 });
+    // Микрофон мог тихо умереть (звонок, Siri, другое приложение) — раз в 20 с проверяем и поднимаем сами.
+    check: function () {
+      if (!App.unlocked || document.visibilityState !== 'visible' || !App.micWanted() || this.suspended || this.paused || this.starting) return;
+      var running = Sound.ctx && Sound.ctx.state === 'running';
+      if (this.micLive() && (!running || now() - this.aliveAt < 15000)) return;
+      this.stopMic(); this.startMic(true).then(function () { UI.renderStatus(); });
     },
-    // Признаки для модели: спектр сейчас и через 80 мс (насколько быстро затух удар).
-    features: function (cb) {
-      var an = this.feat, buf = this.featBuf, sr = Sound.ctx.sampleRate;
-      if (!an) return cb(null);
-      an.getFloatFrequencyData(buf);
-      var first = new Float32Array(buf), l1 = D.levelDb(first);
-      setTimeout(function () {
-        if (!an) return cb(null);
-        an.getFloatFrequencyData(buf);
-        cb(D.features(first, sr, an.fftSize, D.levelDb(buf) - l1));
-      }, 80);
+    // Перед каждым ударом — свежие настройки: строгость зависит от того, идёт ли раунд.
+    tune: function () {
+      var j = this.judge, mot = S.stompMode === 'motion', T = Timer;
+      j.sens = S.sens; j.cal = mot ? S.calMotion : S.calMic; j.low = S.calLow || D.LOW_MIN;
+      j.single = S.stompPattern === 'single'; j.needFelt = S.stompMode === 'both';
+      var strict = T.phase === 'round' && !T.paused;
+      if (strict && !j.strict && T.round === 1) j.since = now();
+      j.strict = strict;
+      j.absHi = mot ? 1 : 0.05; j.absLo = mot ? 0.06 : 0.003;
+      return j;
     },
-    onMicHit: function (peak, floor, t) {
-      var self = this;
-      this.floor = floor;
+    // Признаки для модели: спектр в начале удара и насколько звук затух к его концу.
+    snapshot: function () {
+      if (!this.feat || !(S.stompModel || this.cal)) return;
+      this.feat.getFloatFrequencyData(this.featBuf);
+      this.snap = { db: new Float32Array(this.featBuf), lvl: D.levelDb(this.featBuf) };
+    },
+    features: function () {
+      var s = this.snap; this.snap = null;
+      if (!s || !this.feat) return null;
+      this.feat.getFloatFrequencyData(this.featBuf);
+      return D.features(s.db, Sound.ctx.sampleRate, this.feat.fftSize, D.levelDb(this.featBuf) - s.lvl);
+    },
+    // Дрогнул ли корпус рядом с моментом t (датчик ~60 раз в секунду, приходит с опозданием).
+    felt: function (t) {
+      if (!this.motionOn) return null;
+      var min = Math.max(0.1, this.motHits.det.floor * 5);
+      return this.shakes.some(function (s) { return s.t > t - 60 && s.t < t + 90 && s.d >= min; });
+    },
+    onMicHit: function (h, t) {
+      this.floor = h.floor;
       if (this.guard.blocks(t)) return;
-      if (this.cal) { this.cal.mic(peak, floor, t); return; }
+      if (this.cal) { this.cal.mic(h, t); return; }
       if (t <= this.muteUntil) return;
-      var thr = this.micThr(t, floor);
-      this.thr = thr;
-      var model = S.stompModel;
-      if (peak < (model ? thr * 0.7 : thr)) return;
-      if (!model) {
-        // Без обученной модели — простой фильтр: в топоте должен быть сильный низ (отсекает писки, хлопки, щелчки).
-        if (this.feat) {
-          this.feat.getFloatFrequencyData(this.featBuf);
-          var lh = D.lowHigh(this.featBuf, Sound.ctx.sampleRate, this.feat.fftSize);
-          if (lh < D.LOW_MIN) { UI.onModelScore(null, lh); return; }
-        }
-        this.lastMic = t; this.raw('mic', t); return;
-      }
-      this.features(function (f) {
-        if (!f) return;
-        var p = D.predict(model, f);
-        self.lastP = p;
-        UI.onModelScore(p);
-        if (p >= 0.5) { self.lastMic = t; self.raw('mic', t); }
-      });
+      if (S.stompMode === 'motion') return;
+      var f = S.stompModel ? this.features() : null;
+      this.raw({ t: t, peak: h.peak, floor: h.floor, lowHigh: h.lowHigh, felt: this.felt(t), score: f ? D.predict(S.stompModel, f) : null });
     },
 
-    startMotion: function () {
+    startMotion: function (quiet) {
       var self = this;
       if (this.motionOn) return Promise.resolve();
       var begin = function () {
         window.addEventListener('devicemotion', self.onMotion);
         self.motionOn = true; self.mPrev = null;
-        self.motDet.reset(0.05);
       };
       if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
         return DeviceMotionEvent.requestPermission().then(function (r) {
-          if (r === 'granted') begin(); else UI.toast(L('t.noMotion'));
-        }).catch(function () { UI.toast(L('t.motionAgain')); });
+          if (r === 'granted') begin(); else if (!quiet) UI.toast(L('t.noMotion'));
+        }).catch(function () { if (!quiet) UI.toast(L('t.motionAgain')); }); // без касания iOS отказывает — повторим на первом
       }
-      if (typeof DeviceMotionEvent === 'undefined') { UI.toast(L('t.motionNA')); return Promise.resolve(); }
+      if (typeof DeviceMotionEvent === 'undefined') { if (!quiet) UI.toast(L('t.motionNA')); return Promise.resolve(); }
       begin();
       return Promise.resolve();
     },
@@ -731,34 +742,20 @@
       var t = now();
       if (self.mPrev) {
         var d = Math.hypot(a.x - self.mPrev.x, a.y - self.mPrev.y, a.z - self.mPrev.z);
-        var prev = self.motDet.slow;
-        var thr = D.threshold({ sens: S.sens, cal: S.calMotion, floor: self.motDet.floor, second: self.dbl.waiting(t), absHi: 3.2, absLo: 0.18 });
-        self.mLevel = d; self.mThr = thr;
-        var hit = self.motDet.push(d, t, thr);
-        if (self.cal) { if (!self.guard.blocks(t)) self.cal.motion(d, t, self.motDet.floor, prev); }
-        else if (hit && t > self.muteUntil) { self.lastMotion = t; self.raw('motion', t); }
+        self.mLevel = d;
+        self.shakes.push({ t: t, d: d }); if (self.shakes.length > 60) self.shakes.shift();
+        var prev = self.motHits.det.slow, h = self.motHits.push(d, null, t);
+        if (self.cal) { if (!self.guard.blocks(t)) self.cal.motion(d, t, self.motHits.det.floor, prev); }
+        else if (h && S.stompMode === 'motion' && h.at > self.muteUntil && !self.guard.blocks(h.at)) self.raw({ t: h.at, peak: h.peak, floor: h.floor });
       }
       self.mPrev = { x: a.x, y: a.y, z: a.z };
     },
 
-    // Сырой удар → правило «оба» → одиночный/двойной.
-    raw: function (src, t) {
-      if (src !== 'key' && this.guard.blocks(t)) return;
-      if (S.stompMode === 'both' && src !== 'key') {
-        var other = src === 'mic' ? this.lastMotion : this.lastMic;
-        if (Math.abs(t - other) > 200) return;
-        this.lastMic = this.lastMotion = -1e9;
-      }
-      UI.onRawHit();
-      var self = this;
-      if (S.stompPattern === 'single') {
-        this.sgl.push(t);
-        setTimeout(function () { if (self.sgl.confirm(now())) App.onStomp(); }, this.sgl.qa + 15);
-        return;
-      }
-      var r = this.dbl.push(t);
-      if (r === 'first') UI.onFirstHit();
-      else if (r === 'second') setTimeout(function () { if (self.dbl.confirm(now())) App.onStomp(); }, this.dbl.confirmDelay() + 15);
+    // Удар → судья → отклик на экране; подтверждение — когда после пары наступила тишина.
+    raw: function (h) {
+      var self = this, j = this.tune(), r = j.hit(h);
+      UI.onHit(r, h);
+      if (r === 'second') setTimeout(function () { if (j.confirm(now())) App.onStomp(); }, Math.max(0, h.t + j.confirmDelay() - now()) + 15);
     },
 
     listening: function () { return (this.needsMic() && !!(this.node || this.analyser)) || (this.needsMotion() && this.motionOn); }
@@ -773,9 +770,9 @@
       Stomp.apply().then(function () {
         if (!Stomp.listening()) { UI.toast(L('cl.deaf')); return; }
         self.pos = []; self.neg = []; self.mot = new D.PeakCollector(4);
-        Stomp.dbl.clear();
+        Stomp.judge.clear();
         Stomp.cal = {
-          mic: function (peak, floor, t) { self.onMic(peak, floor, t); },
+          mic: function (h) { self.onMic(h.peak, h.floor, h.lowHigh); },
           motion: function (v, t, floor, prev) { self.mot.push(v, t, floor, prev); self.render(); }
         };
         $('calLayer').hidden = false;
@@ -804,15 +801,12 @@
       }
       this.render();
     },
-    onMic: function (peak, floor, t) {
-      var self = this;
-      if (this.step === 1 && peak < floor * 5) return; // шум, а не удар
-      Stomp.features(function (f) {
-        if (!f || !Stomp.cal) return;
-        if (self.step === 1) self.pos.push({ peak: peak, f: f }); else self.neg.push({ peak: peak, f: f });
-        self.render();
-        if (self.step === 1 && self.count() >= 5) setTimeout(function () { if (self.step === 1 && Stomp.cal) self.next(); }, 700);
-      });
+    onMic: function (peak, floor, low) {
+      var self = this, f = Stomp.features();
+      if (!f || (this.step === 1 && peak < floor * 5)) return; // шум, а не удар
+      (this.step === 1 ? this.pos : this.neg).push({ peak: peak, f: f, low: low });
+      this.render();
+      if (this.step === 1 && this.count() >= 5) setTimeout(function () { if (self.step === 1 && Stomp.cal) self.next(); }, 700);
     },
     count: function () { return Math.max(this.pos.length, Stomp.needsMotion() ? this.mot.events.length : 0); },
     render: function () {
@@ -831,12 +825,15 @@
     finish: function () {
       clearInterval(this.timer);
       if (!Stomp.cal) return;
-      Stomp.cal = null; Stomp.dbl.clear();
+      Stomp.cal = null; Stomp.judge.clear(); Stomp.judge.known = 0;
       $('calLayer').hidden = true;
       var msg = [];
       if (Stomp.needsMic() && this.pos.length >= 3) {
         var peaks = this.pos.map(function (p) { return p.peak; }).sort(function (a, b) { return a - b; });
         S.calMic = peaks[Math.floor(peaks.length / 2)];
+        // Насколько глухой именно этот топот (босиком, в боксёрках, по татами) — от него и граница «звонко — не топот».
+        var lows = this.pos.map(function (p) { return p.low || 0; }).sort(function (a, b) { return a - b; });
+        S.calLow = Math.max(0.05, Math.min(0.5, lows[Math.floor(lows.length / 2)] * 0.4));
         var X = this.pos.map(function (p) { return p.f; }).concat(this.neg.map(function (p) { return p.f; }));
         var y = this.pos.map(function () { return 1; }).concat(this.neg.map(function () { return 0; }));
         var m = D.trainModel(X, y);
@@ -854,7 +851,7 @@
     },
     cancel: function () {
       clearInterval(this.timer);
-      Stomp.cal = null; Stomp.dbl.clear();
+      Stomp.cal = null; Stomp.judge.clear(); Stomp.judge.known = 0;
       $('calLayer').hidden = true;
     }
   };
@@ -1134,7 +1131,7 @@
 
   /* ================= Приложение ================= */
   var App = {
-    unlocked: false, starting: false, micTimer: null,
+    unlocked: false, micTimer: null,
 
     unlock: function () {
       Sound.unlock(); Voice.unlock(); Wake.request();
@@ -1176,20 +1173,13 @@
     onStomp: function () {
       UI.wake();
       if (!$('settings').hidden) { UI.onCalibStomp(); return; }
-      if (!$('voiceLayer').hidden || !$('gate').hidden || !$('calLayer').hidden || this.starting) return;
-      var T = Timer, self = this;
+      if (!$('voiceLayer').hidden || !$('gate').hidden || !$('calLayer').hidden) return;
+      var T = Timer;
       if (T.phase === 'idle' || T.phase === 'done') {
-        UI.flashStomp(); Sound.play('blip');
-        this.starting = true;
-        setTimeout(function () {
-          self.starting = false;
-          if (T.phase === 'idle' || T.phase === 'done') T.start();
-        }, 600);
-        return;
+        if (S.prepSec > 0) Sound.play('blip'); // без подготовки сразу звучит сигнал раунда
+        T.start(); return;
       }
-      if (T.paused) { UI.flashStomp(); T.resume(); return; }
-      if (!this.stompAllowed()) return;
-      UI.flashStomp(); T.pause();
+      if (T.paused) T.resume(); else if (this.stompAllowed()) T.pause();
     },
 
     handleSpeech: function (text, fromOnce) {
@@ -1544,7 +1534,9 @@
           sub += ' · ' + (x.week.count >= x.goal ? L('st.weekDone') : L('st.week', { n: x.week.count, goal: x.goal })) + (x.streak ? ' · ' + L('st.streak', { n: x.streak }) : '');
         }
       }
-      if (App.unlocked && on && !live) sub = (sub ? sub + ' · ' : '') + L('st.deaf');
+      var deaf = App.unlocked && on && !live && !Stomp.starting;
+      $('btnDeaf').hidden = !deaf;
+      if (deaf) sub = ''; // место под кнопку: важнее длительности
       $('idleHint').textContent = hint;
       $('idleSub').textContent = sub;
       $('idleDot').hidden = !App.unlocked || !on;
@@ -1555,17 +1547,15 @@
       $('dimHint').textContent = live ? L('st.start', { how: how }) : L('dim.tap');
     },
 
-    flashStomp: function () {
+    // Отклик на удар: первый топ — бледная стопа, второй — яркая сразу, не дожидаясь тишины. В раунде на первый
+    // не мигаем: там бьют по груше. В настройках — словами, что услышано и почему не засчитано.
+    onHit: function (r, h) {
+      if (!$('settings').hidden) { this.onTestHit(r, h); return; }
+      if ((r !== 'first' && r !== 'second') || !$('gate').hidden || !$('voiceLayer').hidden || !$('calLayer').hidden || !App.stompAllowed()) return;
+      if (r === 'first' && Stomp.judge.strict) return;
+      this.wake();
       var f = $('stompFlash');
-      f.classList.remove('on', 'half'); void f.offsetWidth; f.classList.add('on');
-    },
-    onFirstHit: function () {
-      UI.wake();
-      if (!$('settings').hidden) { $('meterCount').textContent = L('meter.first'); return; }
-      if (!$('gate').hidden || !$('voiceLayer').hidden || !$('calLayer').hidden) return;
-      if (!App.stompAllowed()) return;
-      var f = $('stompFlash');
-      f.classList.remove('on', 'half'); void f.offsetWidth; f.classList.add('half');
+      f.classList.remove('on', 'half'); void f.offsetWidth; f.classList.add(r === 'second' ? 'on' : 'half');
     },
 
     /* --- Чёрный экран в ожидании (экран не гаснет, но почти не тратит батарею) --- */
@@ -1604,7 +1594,7 @@
       this.showTab(tab || this.tab);
       this.syncSettings();
       this.calibHits = 0;
-      $('meterCount').textContent = L('meter.try');
+      this.verdict(L('meter.try'));
       Stomp.setMeter(true);
       if (!this.meterOn) { this.meterOn = true; this.meterLoop(); }
     },
@@ -1717,7 +1707,7 @@
       $('btnCalNext').onclick = function () { Cal.next(); };
       $('btnCalCancel').onclick = function () { Cal.cancel(); };
       $('btnCalReset').onclick = function () {
-        S.calMic = null; S.calMotion = null; S.stompModel = null; save(); self.syncCal(); UI.toast(L('cl.reset'));
+        S.calMic = null; S.calLow = null; S.calMotion = null; S.stompModel = null; save(); self.syncCal(); UI.toast(L('cl.reset'));
       };
       $('stompMode').onchange = function () {
         S.stompMode = this.value; save();
@@ -1869,18 +1859,16 @@
     },
 
     calibHits: 0,
-    onRawHit: function () {
-      if ($('settings').hidden) return;
+    verdict: function (text, kind) { var m = $('meterCount'); m.textContent = text; m.className = 'meter-count ' + (kind || ''); },
+    onTestHit: function (r, h) {
+      if (r === 'bounce' || (r === 'quiet' && h.peak < Stomp.judge.thr(h.t, h.floor) * 0.35)) return; // отскок и далёкий шум — молча
+      this.verdict(L('mt.' + r), r === 'first' || r === 'second' ? 'good' : 'bad');
       var m = document.querySelector('.meter');
       m.classList.add('hit'); setTimeout(function () { m.classList.remove('hit'); }, 200);
     },
-    onModelScore: function (p, lowHigh) {
-      if ($('settings').hidden) return;
-      $('meterCount').textContent = p == null ? L('meter.noLow') : L('meter.model', { verdict: L(p >= 0.5 ? 'meter.yes' : 'meter.no'), p: Math.round(p * 100) });
-    },
     onCalibStomp: function () {
       this.calibHits++;
-      $('meterCount').textContent = L('meter.hits', { n: this.calibHits });
+      this.verdict(L('meter.hits', { n: this.calibHits }), 'win');
       Sound.play('blip');
     },
     meterOn: false,
@@ -1888,8 +1876,9 @@
       var self = this;
       if ($('settings').hidden) { this.meterOn = false; return; }
       var lvl, thr;
-      if (S.stompMode === 'motion') { lvl = Stomp.mLevel; thr = Stomp.mThr; }
-      else { lvl = Stomp.level; thr = Stomp.micThr(now(), Stomp.floor); }
+      var mot = S.stompMode === 'motion';
+      lvl = mot ? Stomp.mLevel : Stomp.level;
+      thr = Stomp.tune().thr(now(), mot ? Stomp.motHits.det.floor : Stomp.floor);
       $('meterFill').style.width = Math.min(100, lvl / (thr * 2 || 1) * 100) + '%';
       setTimeout(function () { requestAnimationFrame(function () { self.meterLoop(); }); }, 50);
     }
@@ -1911,6 +1900,7 @@
   $('dim').addEventListener('click', function () { UI.wake(); });
   // Тик на каждую кнопку, переключатель и список. Главные действия — двойной тик.
   document.addEventListener('click', function (e) {
+    if (App.unlocked && Stomp.wantsFelt() && !Stomp.motionOn) Stomp.startMotion(true); // iOS даёт датчик только по касанию
     var t = e.target;
     var b = t.closest && t.closest('button, input[type="checkbox"], select');
     if (!b || b.disabled) return;
@@ -1920,6 +1910,7 @@
   $('btnResume').onclick = function () { Timer.resume(); };
   $('btnSkip').onclick = function () { Timer.skip(); };
   $('btnReset').onclick = function () { if (this.classList.contains('confirm')) Timer.reset(); else UI.resetConfirm(true); };
+  $('btnDeaf').onclick = function () { Sound.unlock(); Stomp.stopMic(); Stomp.apply(); };
   $('planBtn').onclick = function () { UI.openSettings('workout'); };
   $('btnPauseSettings').onclick = function () { UI.openSettings(); };
   $('chipSettings').onclick = function () { UI.openSettings(); };
@@ -1932,7 +1923,7 @@
   document.addEventListener('keydown', function (e) {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
     if (e.code === 'Space') { e.preventDefault(); if (Timer.phase === 'idle' || Timer.phase === 'done') { if (!App.unlocked) App.unlock(); Timer.start(); } else if (Timer.paused) Timer.resume(); else Timer.pause(); }
-    if (e.key === 's' || e.key === 'ы') Stomp.raw('key', now());
+    if (e.key === 's' || e.key === 'ы') Stomp.raw({ t: now(), peak: 1, floor: 0.001, felt: true });
     if (e.key === 'n' || e.key === 'т') Timer.skip();
     if (e.key === 'r' || e.key === 'к') Timer.reset();
   });
@@ -1941,9 +1932,12 @@
   if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener('loadingdone', function () { UI.fitClock(true); });
   window.addEventListener('resize', function () { UI.fitClock(true); if (!App.unlocked) UI.renderStatus(); }); // совет про поворот
 
-  var hiddenAt = 0;
+  var hiddenAt = 0, hiddenWall = 0;
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'hidden') { hiddenAt = now(); clearTimeout(Timer.tickTimer); return; }
+    if (document.visibilityState === 'hidden') { hiddenAt = now(); hiddenWall = Date.now(); clearTimeout(Timer.tickTimer); return; }
+    // Пока телефон спит, performance.now в Safari стоит — таймер отставал бы на время сна. Догоняем по обычным часам.
+    var slept = hiddenWall ? (Date.now() - hiddenWall) - (now() - hiddenAt) : 0; hiddenWall = 0;
+    if (slept > 1000 && Timer.running() && !Timer.paused) Timer.endAt -= slept;
     if (Sound.ctx && Sound.ctx.state !== 'running') Sound.ctx.resume().catch(function () {});
     if (App.unlocked) Wake.request();
     if (App.unlocked && App.micWanted() && !Stomp.listening() && !Stomp.paused) Stomp.startMic().then(function () { UI.renderStatus(); });

@@ -45,26 +45,85 @@ for (const [t, e] of [['старт', 'start'], ['пауза', 'pause'], ['про
   check('касание: удар сразу после касания отброшен', g.blocks(10030) && g.blocks(10440));
   check('касание: удар чуть раньше касания тоже отброшен (звук в корпусе быстрее события)', g.blocks(9950) && g.blocks(9600));
   check('касание: через полсекунды — снова топот', !g.blocks(10460) && !g.blocks(9540));
-  const s = new D.SingleTap(900, 700);
-  s.push(1000); s.clear();
-  check('SingleTap.clear: ожидающий удар отменён', !s.confirm(2000));
   // Сценарий «держу телефон и жму кнопки»: каждое касание даёт стук — двойной топ не набирается.
-  const dt = new D.DoubleTap(90, 900, 500, 450), guard = new D.TouchGuard(450);
-  let fired = 0;
+  const guard = new D.TouchGuard(450);
+  const tap = (judge, g, t) => g.blocks(t) ? 'touch' : judge.hit({ t, peak: 0.2, floor: 0.003 });
+  let j = new D.StompJudge(), fired = 0;
   for (let k = 0; k < 6; k++) {
     const touchAt = 20000 + k * 700;
-    guard.touch(touchAt); dt.clear();
-    for (const hitAt of [touchAt + 20, touchAt + 180]) {          // стук пальца и стук хаптики
-      if (guard.blocks(hitAt)) continue;
-      if (dt.push(hitAt) === 'second' && dt.confirm(hitAt + 2000)) fired++;
-    }
+    guard.touch(touchAt);
+    for (const hitAt of [touchAt + 20, touchAt + 180]) if (tap(j, guard, hitAt) === 'second') fired++; // стук пальца и хаптики
   }
   check('касания кнопок не запускают таймер', fired === 0, fired + ' срабатываний');
-  // А настоящий двойной топ без касаний — работает.
-  const dt2 = new D.DoubleTap(90, 900, 500, 450), g2 = new D.TouchGuard(450);
-  g2.touch(30000);
-  const ok2 = !g2.blocks(32000) && dt2.push(32000) === 'first' && dt2.push(32350) === 'second' && dt2.confirm(32350 + 500);
+  j = new D.StompJudge(); guard.touch(30000);
+  const ok2 = tap(j, guard, 32000) === 'first' && tap(j, guard, 32350) === 'second' && !j.confirm(32400) && j.confirm(32350 + 500);
   check('настоящий двойной топ через 2 с после касания работает', ok2);
+}
+
+/* ---------- Топот в раунде: рядом бьют по груше ---------- */
+{
+  const feed = (j, hs) => { let n = 0, p = null; for (const h of hs) { if (p != null && h.t >= p) { if (j.confirm(p)) n++; p = null; } if (j.hit(Object.assign({ floor: 0.003, lowHigh: 3 }, h)) === 'second') p = h.t + j.confirmDelay(); } if (p != null && j.confirm(p)) n++; return n; };
+  const combos = []; let t = 1000;
+  for (let k = 0; k < 40; k++) { for (let i = 0; i < 2; i++) { combos.push({ t, peak: 0.06 + 0.03 * ((k + i) % 3) / 2 }); t += 260; } t += 1800; } // сорок «двоек»
+  check('раунд: «двойка» по груше не ставит паузу', feed(new D.StompJudge({ strict: true, known: 0.3 }), combos) === 0);
+  check('… а без строгости раунда ставила бы', feed(new D.StompJudge(), combos) > 20);
+  const pair = [{ t: t + 500, peak: 0.25 }, { t: t + 850, peak: 0.22 }];
+  check('раунд: топ у телефона — громче груши — пауза', feed(new D.StompJudge({ strict: true, known: 0.3 }), combos.concat(pair)) === 1);
+  const soft = pair.map(h => ({ t: h.t, peak: 0.09 }));
+  check('раунд: тихий топ не проходит…', feed(new D.StompJudge({ strict: true }), combos.concat(soft)) === 0);
+  check('… но проходит, если дрогнул корпус', feed(new D.StompJudge({ strict: true }), combos.concat(soft.map(h => ({ t: h.t, peak: h.peak, felt: true })))) === 1);
+}
+/* ---------- Звук → настоящий stomp-worklet.js → судья ---------- */
+{
+  const SR = 48000, vm = require('vm'), fs = require('fs'), path = require('path');
+  const code = fs.readFileSync(path.join(__dirname, '../stomp-worklet.js'), 'utf8');
+  // Удары частоты f (затухают за ~60 мс) в моменты times на фоне шума; низ — тот же фильтр 400 Гц, что в приложении.
+  const listen = (times, f, level) => {
+    const n = SR * 4, x = new Float32Array(n), lp = new Float32Array(n);
+    let seed = 3; const noise = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5) * 0.004;
+    for (let i = 0; i < n; i++) x[i] = noise();
+    for (const t of times) for (let i = 0; i < SR * 0.25; i++) x[Math.round(t * SR) + i] += level * Math.exp(-i / SR / 0.06) * Math.sin(2 * Math.PI * f * i / SR);
+    const w = 2 * Math.PI * 400 / SR, al = Math.sin(w) / 1.5, c = Math.cos(w), a0 = 1 + al;
+    for (let i = 2; i < n; i++) lp[i] = ((1 - c) / 2 * (x[i] + 2 * x[i - 1] + x[i - 2]) + 2 * c * lp[i - 1] - (1 - al) * lp[i - 2]) / a0;
+    const judge = new D.StompJudge(), why = []; let P, p = null, fired = 0;
+    const g = { BoxDetect: D, sampleRate: SR, currentTime: 0, Math, registerProcessor: (name, cls) => { P = cls; },
+      AudioWorkletProcessor: class { constructor() { this.port = { postMessage: m => {
+        if (m.type !== 'hit') return;
+        const at = g.currentTime * 1000 - m.ago, r = judge.hit({ t: at, peak: m.peak, floor: m.floor, lowHigh: m.lowHigh });
+        why.push(r); if (r === 'second') p = at + judge.confirmDelay();
+      } }; } } };
+    g.globalThis = g; vm.runInNewContext(code, g);
+    const w1 = new P();
+    for (let i = 0; i + 128 <= n; i += 128) {
+      g.currentTime = (i + 128) / SR; w1.process([[lp.subarray(i, i + 128)], [x.subarray(i, i + 128)]]);
+      if (p != null && g.currentTime * 1000 >= p) { if (judge.confirm(p)) fired++; p = null; }
+    }
+    return { fired, why: why.join(' ') };
+  };
+  for (const level of [0.03, 0.1, 0.6]) { const r = listen([1.5, 1.9], 110, level); check('звук: двойной глухой удар, громкость ' + level, r.fired === 1, r.why); }
+  let r = listen([1.5], 110, 0.3); check('звук: один удар — не двойной', r.fired === 0, r.why);
+  r = listen([1.2, 1.7, 2.2, 2.7], 110, 0.3); check('звук: ритм — не двойной топ', r.fired === 0, r.why);
+  r = listen([1.5, 1.9], 2000, 0.3); check('звук: писк 2 кГц — не топот', r.fired === 0, r.why);
+}
+/* ---------- Судья: почему удар не засчитан ---------- */
+{
+  const h = (o) => Object.assign({ t: 5000, peak: 0.1, floor: 0.003, lowHigh: 3 }, o), J = o => new D.StompJudge(o);
+  check('судья: тихий удар', J().hit(h({ peak: 0.004 })) === 'quiet');
+  check('судья: звонкий удар — не топот', J().hit(h({ lowHigh: 0.1 })) === 'thin');
+  check('судья: модель против', J().hit(h({ score: 0.1 })) === 'other');
+  check('судья: «Оба» — без датчика не считаем', J({ needFelt: true }).hit(h({ felt: false })) === 'unfelt');
+  const j = J(); j.hit(h()); j.hit(h({ t: 5400 }));
+  check('судья: третий равный удар — ритм', j.hit(h({ t: 5700 })) === 'rhythm' && !j.confirm(9000));
+  const k = J(); k.hit(h()); k.hit(h({ t: 5400 }));
+  check('судья: тихий стук после пары её не отменяет', k.hit(h({ t: 5700, peak: 0.02 })) === 'bounce' && k.confirm(6200));
+}
+/* ---------- Сборщик ударов: шорох перед топом и перекат стопы ---------- */
+{
+  const run = peaks => { const tr = new D.HitTracker(), out = []; for (let i = 0; i < 300; i++) { const e = tr.push(peaks[i] || 0.002, null, i * 10.7); if (e) out.push(e); } return out; };
+  const a = run({ 150: 0.02, 154: 0.2, 155: 0.1 });
+  check('шорох за 40 мс до топа: один удар с настоящим пиком', a.length === 1 && a[0].peak === 0.2 && Math.abs(a[0].at - 154 * 10.7) < 1, JSON.stringify(a));
+  const b = run({ 150: 0.02, 159: 0.2 });
+  check('шорох за 95 мс: топ не потерян', b.some(e => e.peak === 0.2), JSON.stringify(b));
 }
 
 /* ---------- Английский: те же настройки голосом и команды ---------- */
@@ -111,21 +170,17 @@ function stream(ms, noiseLo, noiseHi, events) {
   return out;
 }
 
-const MIC = { absHi: 0.12, absLo: 0.012 };
 function runNew(samples, sens, cal) {
-  const det = new D.OnsetDetector({ floor0: 0.01 });
-  const dbl = new D.DoubleTap();
-  const hits = [], doubles = [], pend = [];
+  const tr = new D.HitTracker({ dt: 12 }), judge = new D.StompJudge({ sens, cal }), hits = [], doubles = [];
+  let p = null; const flush = t => { if (p != null && t >= p.at) { if (judge.confirm(p.at)) doubles.push(p.t); p = null; } };
   for (const [t, v] of samples) {
-    const thr = D.threshold({ sens, cal, floor: det.floor, second: dbl.waiting(t), absHi: MIC.absHi, absLo: MIC.absLo });
-    // как в приложении: после 'second' ждём confirmDelay и проверяем тишину
-    if (pend.length && t >= pend[0].at) { const p = pend.shift(); if (dbl.confirm(t)) doubles.push(p.t); }
-    if (det.push(v, t, thr)) {
-      hits.push(t);
-      if (dbl.push(t) === 'second') pend.push({ t, at: t + dbl.confirmDelay() + 15 });
-    }
+    flush(t);
+    const h = tr.push(v, null, t); if (!h) continue;
+    const r = judge.hit({ t: h.at, peak: h.peak, floor: h.floor });
+    if (r !== 'quiet' && r !== 'bounce') hits.push(h.at);
+    if (r === 'second') p = { t: h.at, at: h.at + judge.confirmDelay() + 15 };
   }
-  for (const p of pend) if (dbl.confirm(p.at)) doubles.push(p.t);
+  flush(1e9);
   return { hits, doubles };
 }
 // Старый алгоритм из первой версии (для сравнения).
@@ -215,9 +270,9 @@ function runOld(samples, sens) {
 }
 // 8д. Одиночный режим: ритм не срабатывает, отдельный удар — да
 {
-  const st = new D.SingleTap(900, 700); let fired = 0;
-  for (let t = 0; t < 5000; t += 510) { st.push(t); if (st.confirm(t + 505)) fired++; }
-  const st2 = new D.SingleTap(900, 700); st2.push(10000); const ok2 = st2.confirm(10715);
+  const st = new D.StompJudge({ single: true }); let fired = 0;
+  for (let t = 1000; t < 6000; t += 510) { st.hit({ t, peak: 0.2, floor: 0.003 }); if (st.confirm(t + 505)) fired++; }
+  const st2 = new D.StompJudge({ single: true }), ok2 = st2.hit({ t: 10000, peak: 0.2, floor: 0.003 }) === 'second' && st2.confirm(10715);
   check('одиночный режим: ритм игнорируется, отдельный удар ловится', fired === 0 && ok2, 'ритм ' + fired + ', одиночный ' + ok2);
 }
 // 9. Калибровка: 4 топа → уровень ≈ медиана; затем тихий двойной (на 40% слабее) ловится, шаги — нет
@@ -282,13 +337,6 @@ function runOld(samples, sens) {
   }
   check('модель на новых примерах ≥ 90% верно', ok / total >= 0.9, Math.round(ok / total * 100) + '% ' + JSON.stringify(conf));
   check('мало примеров → модели нет', D.trainModel(X.slice(0, 4), y.slice(0, 4)) === null);
-  // Фильтр «есть низ»: топот проходит, писк 2 кГц и удар по лапам — нет
-  const beep = spectrum(f => (Math.abs(f - 2000) < 60 ? -10 : -70), 4);
-  let stompPass = 0; for (let i = 0; i < 30; i++) if (D.lowHigh(kinds.stomp()[0], SR, FFT) >= D.LOW_MIN) stompPass++;
-  let padPass = 0; for (let i = 0; i < 30; i++) if (D.lowHigh(kinds.pad()[0], SR, FFT) >= D.LOW_MIN) padPass++;
-  check('фильтр низа: топот проходит', stompPass === 30, stompPass + '/30');
-  check('фильтр низа: писк отсекается', D.lowHigh(beep, SR, FFT) < D.LOW_MIN, D.lowHigh(beep, SR, FFT).toFixed(4));
-  check('фильтр низа: удар по лапам отсекается', padPass === 0, padPass + '/30 прошло');
   const json = JSON.stringify(model);
   check('модель маленькая (< 1 КБ)', json.length < 1024, json.length + ' байт');
 }
